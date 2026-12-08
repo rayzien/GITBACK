@@ -12,6 +12,7 @@ if sys.platform == "win32":
         pass
 
 from rich.console import Console
+from rich.live import Live
 from rich.panel import Panel
 from rich.table import Table
 from rich.prompt import Prompt, Confirm
@@ -61,24 +62,7 @@ def _render_progress_bar(done, total, width=30):
     return f"{bar} [bold blue]{done}/{total}[/bold blue] ([bold green]{pct}%[/bold green])"
 
 
-def run_status_check():
-    ensure_auth()
-    console.print("\n[bold blue]Checking System Status, Live Backups & Credentials...[/bold blue]\n")
-    
-    gh_user = get_github_user()
-    
-    # Check GitLab CLI & User
-    try:
-        res = subprocess.run([GLAB_CMD, "api", "user"], capture_output=True, text=True, encoding="utf-8", errors="replace")
-        if res.returncode == 0 and res.stdout.strip():
-            glab_user = json.loads(res.stdout.strip()).get("username", "Unknown")
-        else:
-            glab_user = "[bold red]Not Authenticated[/bold red]"
-    except Exception:
-        glab_user = "[bold red]CLI Not Found[/bold red]"
-        
-    script_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    backup_dir = os.path.join(script_dir, "repos")
+def _build_status_table(gh_user, glab_user, backup_dir, total_gh_repos):
     mirror_dirs = [os.path.join(backup_dir, f) for f in os.listdir(backup_dir) if f.endswith(".git")] if os.path.exists(backup_dir) else []
     local_mirrors_count = len(mirror_dirs)
 
@@ -86,18 +70,6 @@ def run_status_check():
     if mirror_dirs:
         newest = max(mirror_dirs, key=os.path.getmtime)
         latest_repo = f"[bold green]{os.path.basename(newest).removesuffix('.git')}[/bold green]"
-
-    # Fetch total GitHub repos for progress bar
-    total_gh_repos = 0
-    try:
-        gh_res = subprocess.run(
-            ["gh", "repo", "list", gh_user, "--limit", "1000", "--json", "name"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10
-        )
-        if gh_res.returncode == 0 and gh_res.stdout.strip():
-            total_gh_repos = len(json.loads(gh_res.stdout.strip()))
-    except Exception:
-        pass
 
     running_procs = _get_running_gitback_processes()
 
@@ -116,9 +88,55 @@ def run_status_check():
     else:
         table.add_row("Running Backups", "[bold red]IDLE (No active backup process)[/bold red]")
     table.add_row("Backup Progress", _render_progress_bar(local_mirrors_count, total_gh_repos))
+    return table
 
-    console.print(table)
+
+def _get_status_context():
+    ensure_auth()
+    gh_user = get_github_user()
+    try:
+        res = subprocess.run([GLAB_CMD, "api", "user"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if res.returncode == 0 and res.stdout.strip():
+            glab_user = json.loads(res.stdout.strip()).get("username", "Unknown")
+        else:
+            glab_user = "[bold red]Not Authenticated[/bold red]"
+    except Exception:
+        glab_user = "[bold red]CLI Not Found[/bold red]"
+
+    script_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    backup_dir = os.path.join(script_dir, "repos")
+
+    total_gh_repos = 0
+    try:
+        gh_res = subprocess.run(
+            ["gh", "repo", "list", gh_user, "--limit", "1000", "--json", "name"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10
+        )
+        if gh_res.returncode == 0 and gh_res.stdout.strip():
+            total_gh_repos = len(json.loads(gh_res.stdout.strip()))
+    except Exception:
+        pass
+    return gh_user, glab_user, backup_dir, total_gh_repos
+
+
+def run_status_check():
+    console.print("\n[bold blue]Checking System Status, Live Backups & Credentials...[/bold blue]\n")
+    gh_user, glab_user, backup_dir, total_gh_repos = _get_status_context()
+    console.print(_build_status_table(gh_user, glab_user, backup_dir, total_gh_repos))
     console.print()
+
+
+def run_live_progress():
+    import time
+    console.print("\n[bold blue]Starting Live Backup Progress Monitor (Press Ctrl+C to exit)...[/bold blue]\n")
+    gh_user, glab_user, backup_dir, total_gh_repos = _get_status_context()
+    try:
+        with Live(_build_status_table(gh_user, glab_user, backup_dir, total_gh_repos), refresh_per_second=1, console=console) as live:
+            while True:
+                time.sleep(1)
+                live.update(_build_status_table(gh_user, glab_user, backup_dir, total_gh_repos))
+    except KeyboardInterrupt:
+        console.print("\n[bold green]Exited live progress monitor.[/bold green]\n")
 
 def interactive_menu():
     while True:
@@ -175,7 +193,7 @@ def main():
         description="GITBACK - Easy GitHub to GitLab Backup & Verification CLI",
         formatter_class=argparse.RawTextHelpFormatter
     )
-    parser.add_argument("command", nargs="?", choices=["status", "backup", "verify"], help="Optional subcommand (status, backup, verify)")
+    parser.add_argument("command", nargs="?", choices=["status", "progress", "backup", "verify"], help="Optional subcommand (status, progress, backup, verify)")
     parser.add_argument("-b", "--backup", action="store_true", help="Run backup process for GitHub repositories to GitLab")
     parser.add_argument("-r", "--repos", nargs="*", help="Specific repository names to target for backup")
     parser.add_argument("-v", "--verify", action="store_true", help="Run verification report comparing GitHub and GitLab")
@@ -187,7 +205,10 @@ def main():
 
     args = parser.parse_args()
 
-    if args.command == "status":
+    if args.command == "progress":
+        run_live_progress()
+        return
+    elif args.command == "status":
         args.status = True
     elif args.command == "backup":
         args.backup = True
