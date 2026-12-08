@@ -21,9 +21,49 @@ console = Console()
 from .backup_script import run_backup, ensure_auth, GLAB_CMD, get_github_user
 from .verify_backups import main as verify_main
 
+def _get_running_gitback_processes():
+    """Return a list of currently running gitback/git-mirror processes."""
+    procs = []
+    try:
+        if sys.platform == "win32":
+            cmd = [
+                "powershell", "-NoProfile", "-Command",
+                "Get-CimInstance Win32_Process | Where-Object { "
+                "($_.Name -in @('gitback.exe','git.exe','python.exe')) -and "
+                "($_.CommandLine -match 'gitback|GITBACK') -and "
+                "($_.ProcessId -ne $PID) "
+                "} | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress"
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
+            if res.returncode == 0 and res.stdout.strip():
+                data = json.loads(res.stdout.strip())
+                if isinstance(data, dict):
+                    data = [data]
+                for p in data:
+                    cmdline = (p.get("CommandLine") or "").strip()
+                    if "status" in cmdline.lower() and "gitback" in cmdline.lower():
+                        continue
+                    procs.append(f"PID {p.get('ProcessId')} ({p.get('Name')}): {cmdline[:70]}")
+    except Exception:
+        pass
+    return procs
+
+
+def _render_progress_bar(done, total, width=30):
+    """Render a red/blue/green progress bar string."""
+    if total <= 0:
+        return "[red]No repositories found[/red]"
+    ratio = min(1.0, max(0.0, done / total))
+    filled = int(width * ratio)
+    empty = width - filled
+    pct = int(ratio * 100)
+    bar = f"[bold green]{'█' * filled}[/bold green][bold red]{'░' * empty}[/bold red]"
+    return f"{bar} [bold blue]{done}/{total}[/bold blue] ([bold green]{pct}%[/bold green])"
+
+
 def run_status_check():
     ensure_auth()
-    console.print("\n[bold cyan]Checking System Status & Credentials...[/bold cyan]\n")
+    console.print("\n[bold blue]Checking System Status, Live Backups & Credentials...[/bold blue]\n")
     
     gh_user = get_github_user()
     
@@ -33,23 +73,49 @@ def run_status_check():
         if res.returncode == 0 and res.stdout.strip():
             glab_user = json.loads(res.stdout.strip()).get("username", "Unknown")
         else:
-            glab_user = "[red]Not Authenticated[/red]"
+            glab_user = "[bold red]Not Authenticated[/bold red]"
     except Exception:
-        glab_user = "[red]CLI Not Found[/red]"
+        glab_user = "[bold red]CLI Not Found[/bold red]"
         
     script_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     backup_dir = os.path.join(script_dir, "repos")
-    local_mirrors_count = len([f for f in os.listdir(backup_dir) if f.endswith(".git")]) if os.path.exists(backup_dir) else 0
+    mirror_dirs = [os.path.join(backup_dir, f) for f in os.listdir(backup_dir) if f.endswith(".git")] if os.path.exists(backup_dir) else []
+    local_mirrors_count = len(mirror_dirs)
 
-    table = Table(title="GITBACK Environment Overview", border_style="cyan")
-    table.add_column("Component", style="yellow")
+    latest_repo = "[bold red]None[/bold red]"
+    if mirror_dirs:
+        newest = max(mirror_dirs, key=os.path.getmtime)
+        latest_repo = f"[bold green]{os.path.basename(newest).removesuffix('.git')}[/bold green]"
+
+    # Fetch total GitHub repos for progress bar
+    total_gh_repos = 0
+    try:
+        gh_res = subprocess.run(
+            ["gh", "repo", "list", gh_user, "--limit", "1000", "--json", "name"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10
+        )
+        if gh_res.returncode == 0 and gh_res.stdout.strip():
+            total_gh_repos = len(json.loads(gh_res.stdout.strip()))
+    except Exception:
+        pass
+
+    running_procs = _get_running_gitback_processes()
+
+    table = Table(title="[bold blue]GITBACK Environment & Live Backup Status[/bold blue]", border_style="blue")
+    table.add_column("Component", style="bold blue")
     table.add_column("Status / Info", style="white")
 
-    table.add_row("GitHub User", f"[green]{gh_user}[/green]")
-    table.add_row("GitLab User", f"[green]{glab_user}[/green]" if not glab_user.startswith("[red]") else glab_user)
-    table.add_row("GitLab CLI Path", GLAB_CMD)
-    table.add_row("Local Mirrors Folder", backup_dir)
-    table.add_row("Mirrors Cached Locally", f"[bold cyan]{local_mirrors_count}[/bold cyan] repositories")
+    table.add_row("GitHub User", f"[bold green]{gh_user}[/bold green]")
+    table.add_row("GitLab User", f"[bold green]{glab_user}[/bold green]" if not str(glab_user).startswith("[bold red]") else glab_user)
+    table.add_row("GitLab CLI Path", f"[blue]{GLAB_CMD}[/blue]")
+    table.add_row("Local Mirrors Folder", f"[blue]{backup_dir}[/blue]")
+    table.add_row("Mirrors Cached Locally", f"[bold green]{local_mirrors_count}[/bold green] / [bold blue]{total_gh_repos or '?'}[/bold blue] repositories")
+    table.add_row("Latest / Active Repo", latest_repo)
+    if running_procs:
+        table.add_row("Running Backups", "[bold green]ACTIVE[/bold green]\n" + "\n".join(f"[blue]• {p}[/blue]" for p in running_procs))
+    else:
+        table.add_row("Running Backups", "[bold red]IDLE (No active backup process)[/bold red]")
+    table.add_row("Backup Progress", _render_progress_bar(local_mirrors_count, total_gh_repos))
 
     console.print(table)
     console.print()
