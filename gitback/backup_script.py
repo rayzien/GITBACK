@@ -173,7 +173,7 @@ def ensure_gitlab_repo(glab_user, glab_repo_name, logger=None):
         return False
     return True
 
-def migrate_releases(repo_name, github_user, glab_user, logger):
+def migrate_releases(repo_name, github_user, glab_user, logger, ignore_network=False):
     import tempfile
     import shutil
     
@@ -433,7 +433,7 @@ def run_backup(target_repos=None, direct_import=False, ignore_network=False):
             else:
                 logger.update_stats(status="success", retries_used=retries_used)
                 # Successfully verified / pushed, now check & migrate releases!
-                migrate_releases(name, github_user, glab_user, logger)
+                migrate_releases(name, github_user, glab_user, logger, ignore_network=ignore_network)
                 
             logger.update_overall()
             

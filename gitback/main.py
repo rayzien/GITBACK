@@ -109,6 +109,7 @@ def main():
         description="GITBACK - Easy GitHub to GitLab Backup & Verification CLI",
         formatter_class=argparse.RawTextHelpFormatter
     )
+    parser.add_argument("command", nargs="?", choices=["status", "backup", "verify"], help="Optional subcommand (status, backup, verify)")
     parser.add_argument("-b", "--backup", action="store_true", help="Run backup process for GitHub repositories to GitLab")
     parser.add_argument("-r", "--repos", nargs="*", help="Specific repository names to target for backup")
     parser.add_argument("-v", "--verify", action="store_true", help="Run verification report comparing GitHub and GitLab")
@@ -119,6 +120,13 @@ def main():
 
 
     args = parser.parse_args()
+
+    if args.command == "status":
+        args.status = True
+    elif args.command == "backup":
+        args.backup = True
+    elif args.command == "verify":
+        args.verify = True
 
     # If any specific command flag is passed, execute command non-interactively
     if args.status:
