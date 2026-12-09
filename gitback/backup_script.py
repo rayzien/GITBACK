@@ -13,6 +13,7 @@ if sys.platform == "win32":
 
 import shutil
 from .logger import BackupLogger
+from .network import run_with_network_pause
 
 def get_glab_cmd():
     glab_in_path = shutil.which("glab")
@@ -35,7 +36,11 @@ def get_github_token():
         pass
     return ""
 
-def get_github_user():
+def get_github_user(wait_for_net=False):
+    if wait_for_net:
+        code, out, _ = run_cmd_status(["gh", "api", "user", "-q", ".login"], retries=3, check=True)
+        if code == 0 and out:
+            return out
     try:
         res = subprocess.run(["gh", "api", "user", "-q", ".login"], capture_output=True, text=True, encoding="utf-8", errors="replace")
         if res.returncode == 0 and res.stdout.strip():
@@ -65,29 +70,84 @@ def ensure_auth():
     except Exception:
         pass
 
-def run_cmd(cmd, cwd=None, check=True, capture_output=True, retries=3):
-    import time
-    for attempt in range(retries):
+def run_cmd_status(cmd, cwd=None, retries=3, check=False, capture_output=True):
+    def _exec_once():
         try:
             res = subprocess.run(cmd, cwd=cwd, check=check, capture_output=capture_output, text=True, encoding="utf-8", errors="replace")
-            return res.stdout.strip() if res.stdout else ""
+            return res.returncode, res.stdout or "", res.stderr or ""
         except subprocess.CalledProcessError as e:
-            err_msg = (e.stderr or "") + (e.output or "")
-            if "no such host" in err_msg.lower() or "connection reset" in err_msg.lower() or "502" in err_msg or "503" in err_msg or "429" in err_msg:
-                if attempt < retries - 1:
-                    time.sleep(3)
-                    continue
-            if check:
-                print(f"Error running command: {' '.join(cmd)}")
-                print(f"Output: {e.output}")
-                print(f"Error: {e.stderr}")
-                sys.exit(1)
-            return None
-        except Exception:
-            if attempt < retries - 1:
-                time.sleep(3)
-                continue
-            return None
+            return e.returncode or 1, e.stdout or "", e.stderr or ""
+        except OSError as e:
+            return 1, "", str(e)
+
+    def _on_pause():
+        print("Network lost! Pausing until GitHub & GitLab are reachable again...")
+
+    def _on_resume(elapsed):
+        print(f"Network restored after {elapsed:.0f}s! Resuming...")
+
+    code, out, err = run_with_network_pause(
+        _exec_once,
+        retries=retries,
+        on_pause=_on_pause,
+        on_resume=_on_resume,
+        stop_on_non_network=not check,
+    )
+    return code, (out.strip() if out else ""), (err.strip() if err else "")
+
+
+def run_cmd(cmd, cwd=None, check=True, capture_output=True, retries=3):
+    code, out, err = run_cmd_status(cmd, cwd=cwd, retries=retries, check=check, capture_output=capture_output)
+    if code == 0:
+        return out
+    if check:
+        print(f"Error running command: {' '.join(cmd)}")
+        print(f"Output: {out}")
+        print(f"Error: {err}")
+        sys.exit(1)
+    return out
+
+
+def allow_gitlab_force_push(glab_user, glab_repo_name, logger=None):
+    """Allow force-pushing protected branches on the GitLab backup mirror."""
+    import urllib.parse
+    code, branches_json, _ = run_cmd_status(
+        [GLAB_CMD, "api", f"/projects/{glab_user}%2F{glab_repo_name}/protected_branches"],
+        retries=1,
+    )
+    if code != 0 or not branches_json:
+        return False
+    try:
+        branches = json.loads(branches_json)
+    except Exception:
+        return False
+    if not isinstance(branches, list) or not branches:
+        return False
+
+    updated = False
+    for br in branches:
+        bname = br.get("name")
+        if not bname:
+            continue
+        encoded = urllib.parse.quote(bname, safe="")
+        patch_code, _, _ = run_cmd_status(
+            [GLAB_CMD, "api", "-X", "PATCH", f"/projects/{glab_user}%2F{glab_repo_name}/protected_branches/{encoded}", "-f", "allow_force_push=true"],
+            retries=1,
+        )
+        if patch_code == 0:
+            updated = True
+            if logger:
+                logger.log_info(f"Enabled force-push mirror sync on protected GitLab branch '[bold]{bname}[/]' for {glab_repo_name}.")
+            continue
+        del_code, _, _ = run_cmd_status(
+            [GLAB_CMD, "api", "-X", "DELETE", f"/projects/{glab_user}%2F{glab_repo_name}/protected_branches/{encoded}"],
+            retries=1,
+        )
+        if del_code == 0:
+            updated = True
+            if logger:
+                logger.log_info(f"Removed branch protection on GitLab branch '[bold]{bname}[/]' for {glab_repo_name}.")
+    return updated
 
 
 def sanitize_glab_name(name):
@@ -159,16 +219,16 @@ def ensure_gitlab_repo(glab_user, glab_repo_name, logger=None):
         if logger:
             logger.log_info(f"Creating missing private GitLab repo: [bold]{glab_repo_name}[/bold]...")
         for attempt in range(5):
-            res = subprocess.run([GLAB_CMD, "repo", "create", glab_repo_name, "--private"], capture_output=True, text=True, encoding="utf-8", errors="replace")
-            if res.returncode == 0:
+            code, out, err = run_cmd_status([GLAB_CMD, "repo", "create", glab_repo_name, "--private"], retries=1)
+            if code == 0:
                 return True
-            if "429" in res.stderr or "too many times" in res.stderr.lower():
+            if "429" in err or "too many times" in err.lower():
                 if logger:
                     logger.log_warning(f"GitLab API rate limited when creating {glab_repo_name}. Retrying in 5 seconds (Attempt {attempt+1}/5)...")
                 time.sleep(5)
             else:
                 if logger:
-                    logger.log_warning(f"GitLab repo create output for {glab_repo_name}: {res.stderr.strip() or res.stdout.strip()}")
+                    logger.log_warning(f"GitLab repo create output for {glab_repo_name}: {err or out}")
                 break
         return False
     return True
@@ -238,7 +298,7 @@ def migrate_releases(repo_name, github_user, glab_user, logger, ignore_network=F
         
         try:
             # 1. Download assets (ignore errors if no assets exist)
-            logger.run_command(["gh", "release", "download", tag, "-D", temp_dir, "-R", f"{github_user}/{repo_name}"], description=f"Downloading assets for {tag}")
+            logger.run_command(["gh", "release", "download", tag, "--clobber", "-D", temp_dir, "-R", f"{github_user}/{repo_name}"], description=f"Downloading assets for {tag}", retries=3)
             
             # 2. Get notes
             notes = run_cmd(["gh", "release", "view", tag, "--json", "body", "-q", ".body", "-R", f"{github_user}/{repo_name}"], check=False)
@@ -249,7 +309,7 @@ def migrate_releases(repo_name, github_user, glab_user, logger, ignore_network=F
             assets = [os.path.join(temp_dir, f) for f in os.listdir(temp_dir) if f != "notes.md"]
             glab_cmd = [GLAB_CMD, "release", "create", tag, "--name", rel_name, "--notes-file", notes_file, "-R", f"{glab_user}/{glab_repo_name}"] + assets
             
-            code, out = logger.run_command(glab_cmd, description=f"Uploading release {tag}")
+            code, out = logger.run_command(glab_cmd, description=f"Uploading release {tag}", retries=3)
             if code == 0:
                 logger.log_info(f"Release version [bold]{tag}[/] updated successfully on GitLab.")
             else:
@@ -293,7 +353,7 @@ def run_backup(target_repos=None, direct_import=False, ignore_network=False):
     if not os.path.exists(backup_dir):
         os.makedirs(backup_dir)
         
-    github_user = get_github_user()
+    github_user = get_github_user(wait_for_net=True)
     repos_json = run_cmd(["gh", "repo", "list", github_user, "--limit", "1000", "--json", "name,visibility,url,diskUsage"])
     repos = json.loads(repos_json)
     
@@ -324,6 +384,7 @@ def run_backup(target_repos=None, direct_import=False, ignore_network=False):
             else:
                 size_str = f"{size_kb} KB"
                 
+            logger.set_current_repo(name)
             logger.log_info(f"Processing: [bold]{name}[/] ({visibility}) - Size: [yellow]{size_str}[/]")
             
             # Setup GitLab repo cleanly
@@ -341,12 +402,15 @@ def run_backup(target_repos=None, direct_import=False, ignore_network=False):
                 
                 glab_check = run_cmd([GLAB_CMD, "api", f"/projects/{glab_user}%2F{glab_repo_name}"], check=False)
                 if glab_check and "message" in glab_check and "404" in glab_check:
-                    res = subprocess.run([GLAB_CMD, "api", "/projects", "-X", "POST", "-f", f"path={glab_repo_name}", "-f", f"name={glab_repo_name}", "-f", f"import_url={import_url}", "-f", "visibility=private"], capture_output=True, text=True)
-                    if res.returncode == 0:
+                    imp_code, _, imp_err = run_cmd_status(
+                        [GLAB_CMD, "api", "/projects", "-X", "POST", "-f", f"path={glab_repo_name}", "-f", f"name={glab_repo_name}", "-f", f"import_url={import_url}", "-f", "visibility=private"],
+                        retries=3,
+                    )
+                    if imp_code == 0:
                         logger.log_info(f"Successfully started direct import for {name} on GitLab servers.")
                         logger.update_stats(status="success", retries_used=0)
                     else:
-                        logger.log_error(f"Failed to trigger direct import: {res.stderr}")
+                        logger.log_error(f"Failed to trigger direct import: {imp_err}")
                         logger.update_stats(status="failed", retries_used=0)
                 else:
                     logger.log_info(f"Repo {name} already exists on GitLab. Skipping direct import (it handles initial copy).")
@@ -354,7 +418,11 @@ def run_backup(target_repos=None, direct_import=False, ignore_network=False):
                 logger.update_overall()
                 continue
 
-            ensure_gitlab_repo(glab_user, glab_repo_name, logger=logger)
+            if not ensure_gitlab_repo(glab_user, glab_repo_name, logger=logger):
+                logger.log_error(f"Could not verify or create GitLab repo for {name}. Skipping.")
+                logger.update_stats(status="failed", retries_used=0)
+                logger.update_overall()
+                continue
 
             
             repo_path = os.path.join(backup_dir, f"{name}.git")
@@ -391,7 +459,7 @@ def run_backup(target_repos=None, direct_import=False, ignore_network=False):
                     logger.update_overall()
                     continue
             else:
-                code, out = logger.run_command(["git", "fetch", "--tags", "--prune", "origin"], cwd=repo_path, description=f"Verifying & fetching updates for {name}")
+                code, out = logger.run_command(["git", "fetch", "--tags", "--prune", "origin"], cwd=repo_path, description=f"Verifying & fetching updates for {name}", retries=3)
                 if code != 0:
                     logger.log_error(f"Failed to update {name}. Skipping.")
                     logger.update_stats(status="failed", retries_used=retries_used)
@@ -417,12 +485,21 @@ def run_backup(target_repos=None, direct_import=False, ignore_network=False):
                     logger.log_info(f"GitLab remote for [bold]{name}[/] exists already and updated already (Local -> GitLab). Skipping push.")
                 else:
                     logger.log_info(f"GitLab remote for [bold]{name}[/] is missing refs or out of date. Pushing updates...")
-                    for attempt in range(3):
-                        code, out = logger.run_command(["git", "push", "gitlab", "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*", "--progress"], cwd=repo_path, description=f"Pushing {name} (Attempt {attempt+1})")
+                    protected_handled = False
+                    attempts_left = 3
+                    attempt_num = 0
+                    while attempts_left > 0:
+                        attempt_num += 1
+                        code, out = logger.run_command(["git", "push", "gitlab", "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*", "--progress"], cwd=repo_path, description=f"Pushing {name} (Attempt {attempt_num})")
                         if code == 0:
                             break
+                        if not protected_handled and "protected branch" in (out or "").lower():
+                            protected_handled = True
+                            if allow_gitlab_force_push(glab_user, glab_repo_name, logger=logger):
+                                continue
+                        attempts_left -= 1
                         retries_used += 1
-                        logger.log_warning(f"Push attempt {attempt+1} failed for {name}.")
+                        logger.log_warning(f"Push attempt {attempt_num} failed for {name}.")
                     
                     if code != 0:
                         logger.log_error(f"Failed to push {name} after 3 attempts. See logs for details.")

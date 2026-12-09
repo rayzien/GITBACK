@@ -1,4 +1,6 @@
 import os
+import re
+import shlex
 import sys
 import json
 import argparse
@@ -20,11 +22,63 @@ from rich.prompt import Prompt, Confirm
 console = Console()
 
 from .backup_script import run_backup, ensure_auth, GLAB_CMD, get_github_user
+from .network import is_network_available, read_runtime_state
 from .verify_backups import main as verify_main
+
+def _is_active_backup_cmdline(cmdline, pid=None, runtime_pid=None):
+    """Return True if cmdline represents an active backup/verify process (not monitor/status/idle menu)."""
+    if not cmdline:
+        return False
+    try:
+        tokens = shlex.split(cmdline, posix=False)
+    except ValueError:
+        tokens = cmdline.split()
+
+    args = []
+    found_entry = False
+    for tok in tokens:
+        cleaned = tok.strip('"').strip("'").lower()
+        base = os.path.basename(cleaned)
+        if not found_entry:
+            if base in ("gitback", "gitback.exe", "gitback.main", "gitback.verify_backups", "gitback.backup_script"):
+                found_entry = True
+            elif base in ("git", "git.exe"):
+                return True
+            continue
+        args.append(tok.strip('"').strip("'"))
+
+    if not found_entry:
+        return False
+    if not args:
+        return pid is not None and runtime_pid is not None and int(pid) == int(runtime_pid)
+
+    backup_flags = {"-b", "--backup", "-v", "--verify", "-r", "--repos", "-d", "--direct", "backup", "verify"}
+    monitor_flags = {"status", "progress", "-s", "--status", "-h", "--help"}
+    skip_repo_values = False
+    has_backup_intent = False
+    for a in args:
+        low = a.lower()
+        if skip_repo_values:
+            if low.startswith("-"):
+                skip_repo_values = False
+            else:
+                continue
+        if low in ("-r", "--repos"):
+            skip_repo_values = True
+            has_backup_intent = True
+            continue
+        if low in monitor_flags:
+            return False
+        if low in backup_flags:
+            has_backup_intent = True
+    return has_backup_intent
+
 
 def _get_running_gitback_processes():
     """Return a list of currently running gitback/git-mirror processes."""
     procs = []
+    runtime = read_runtime_state()
+    runtime_pid = runtime.get("pid") if isinstance(runtime, dict) else None
     try:
         if sys.platform == "win32":
             cmd = [
@@ -42,9 +96,23 @@ def _get_running_gitback_processes():
                     data = [data]
                 for p in data:
                     cmdline = (p.get("CommandLine") or "").strip()
-                    if "status" in cmdline.lower() and "gitback" in cmdline.lower():
+                    pid_val = p.get("ProcessId")
+                    if not _is_active_backup_cmdline(cmdline, pid=pid_val, runtime_pid=runtime_pid):
                         continue
-                    procs.append(f"PID {p.get('ProcessId')} ({p.get('Name')}): {cmdline[:70]}")
+                    procs.append(f"PID {pid_val} ({p.get('Name')}): {cmdline[:70]}")
+        else:
+            res = subprocess.run(["ps", "-eo", "pid=,comm=,args="], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    parts = line.strip().split(None, 2)
+                    if len(parts) < 3:
+                        continue
+                    pid_str, comm, cmdline = parts
+                    if pid_str == str(os.getpid()):
+                        continue
+                    pid_val = int(pid_str) if pid_str.isdigit() else None
+                    if ("gitback" in cmdline or "GITBACK" in cmdline) and _is_active_backup_cmdline(cmdline, pid=pid_val, runtime_pid=runtime_pid):
+                        procs.append(f"PID {pid_str} ({comm}): {cmdline[:70]}")
     except Exception:
         pass
     return procs
@@ -62,16 +130,46 @@ def _render_progress_bar(done, total, width=30):
     return f"{bar} [bold blue]{done}/{total}[/bold blue] ([bold green]{pct}%[/bold green])"
 
 
+def _validate_runtime_state(runtime, running_procs):
+    """Return runtime state only if a matching backup process is currently alive."""
+    if not runtime or not running_procs:
+        return None
+    rt_pid = runtime.get("pid")
+    if rt_pid is None:
+        return runtime
+    live_pids = set()
+    for p in running_procs:
+        m = re.match(r"PID\s+(\d+)\b", p)
+        if m:
+            live_pids.add(int(m.group(1)))
+    if int(rt_pid) in live_pids:
+        return runtime
+    # Also accept if a child git process belongs to an active python/gitback run
+    if sys.platform != "win32":
+        try:
+            os.kill(int(rt_pid), 0)
+            return runtime
+        except OSError:
+            return None
+    return None
+
+
 def _build_status_table(gh_user, glab_user, backup_dir, total_gh_repos):
     mirror_dirs = [os.path.join(backup_dir, f) for f in os.listdir(backup_dir) if f.endswith(".git")] if os.path.exists(backup_dir) else []
     local_mirrors_count = len(mirror_dirs)
 
-    latest_repo = "[bold red]None[/bold red]"
-    if mirror_dirs:
-        newest = max(mirror_dirs, key=os.path.getmtime)
-        latest_repo = f"[bold green]{os.path.basename(newest).removesuffix('.git')}[/bold green]"
-
+    net_online = is_network_available(timeout=1.5)
     running_procs = _get_running_gitback_processes()
+    runtime = _validate_runtime_state(read_runtime_state(), running_procs)
+
+    active_repo = None
+    if runtime and runtime.get("repo"):
+        active_repo = runtime["repo"]
+    elif mirror_dirs:
+        newest = max(mirror_dirs, key=os.path.getmtime)
+        active_repo = os.path.basename(newest).removesuffix(".git")
+
+    latest_repo = f"[bold green]{active_repo}[/bold green]" if active_repo else "[bold red]None[/bold red]"
 
     table = Table(title="[bold blue]GITBACK Environment & Live Backup Status[/bold blue]", border_style="blue")
     table.add_column("Component", style="bold blue")
@@ -81,12 +179,20 @@ def _build_status_table(gh_user, glab_user, backup_dir, total_gh_repos):
     table.add_row("GitLab User", f"[bold green]{glab_user}[/bold green]" if not str(glab_user).startswith("[bold red]") else glab_user)
     table.add_row("GitLab CLI Path", f"[blue]{GLAB_CMD}[/blue]")
     table.add_row("Local Mirrors Folder", f"[blue]{backup_dir}[/blue]")
+    table.add_row("Network Status", "[bold green]ONLINE[/bold green]" if net_online else "[bold red]OFFLINE / PAUSED (Waiting for network)[/bold red]")
     table.add_row("Mirrors Cached Locally", f"[bold green]{local_mirrors_count}[/bold green] / [bold blue]{total_gh_repos or '?'}[/bold blue] repositories")
     table.add_row("Latest / Active Repo", latest_repo)
+
+    is_paused = bool(running_procs) and (bool(runtime and runtime.get("state") == "PAUSED_NETWORK") or not net_online)
     if running_procs:
-        table.add_row("Running Backups", "[bold green]ACTIVE[/bold green]\n" + "\n".join(f"[blue]• {p}[/blue]" for p in running_procs))
+        status_label = "[bold red]PAUSED (Waiting for network)[/bold red]" if is_paused else "[bold green]ACTIVE[/bold green]"
+        proc_lines = "\n".join(f"[blue]• {p}[/blue]" for p in running_procs)
+        table.add_row("Running Backups", f"{status_label}\n{proc_lines}")
     else:
         table.add_row("Running Backups", "[bold red]IDLE (No active backup process)[/bold red]")
+
+    if runtime and runtime.get("total"):
+        table.add_row("Current Run Progress", _render_progress_bar(runtime.get("done", 0), runtime["total"]))
     table.add_row("Backup Progress", _render_progress_bar(local_mirrors_count, total_gh_repos))
     return table
 
@@ -133,12 +239,16 @@ def run_live_progress():
     try:
         with Live(_build_status_table(gh_user, glab_user, backup_dir, total_gh_repos), refresh_per_second=1, console=console) as live:
             while True:
-                time.sleep(1)
+                time.sleep(2)
+                if (total_gh_repos == 0 or "[bold red]" in str(glab_user)) and is_network_available(timeout=1.5):
+                    gh_user, glab_user, backup_dir, total_gh_repos = _get_status_context()
                 live.update(_build_status_table(gh_user, glab_user, backup_dir, total_gh_repos))
     except KeyboardInterrupt:
         console.print("\n[bold green]Exited live progress monitor.[/bold green]\n")
 
-def interactive_menu():
+def interactive_menu(args=None):
+    direct = bool(getattr(args, "direct", False))
+    ignore_network = bool(getattr(args, "ignore_network", False))
     while True:
         console.print(Panel.fit(
             "[bold cyan]GITBACK - GitHub to GitLab Backup & Sync Tool[/bold cyan]\n"
@@ -160,7 +270,7 @@ def interactive_menu():
 
         if choice == "1":
             console.print("\n[bold cyan]Starting full repository backup...[/bold cyan]\n")
-            run_backup(direct_import=args.direct, ignore_network=args.ignore_network)
+            run_backup(direct_import=direct, ignore_network=ignore_network)
 
         elif choice == "d":
             console.print("\n[bold cyan]Starting direct import backup (no local download)...[/bold cyan]\n")
@@ -170,13 +280,20 @@ def interactive_menu():
             repos_list = [r.strip() for r in repos_input.split() if r.strip()]
             if repos_list:
                 console.print(f"\n[bold cyan]Starting targeted backup for {len(repos_list)} repositories...[/bold cyan]\n")
-                run_backup(target_repos=repos_list, direct_import=args.direct, ignore_network=args.ignore_network)
+                run_backup(target_repos=repos_list, direct_import=direct, ignore_network=ignore_network)
             else:
                 console.print("[yellow]No repository names entered.[/yellow]\n")
         elif choice == "3":
             console.print("\n[bold cyan]Starting backup verification...[/bold cyan]\n")
             auto_fix = Confirm.ask("Automatically back up any missing repos or releases found?", default=True)
-            sys.argv = [sys.argv[0]] + (["-y"] if auto_fix else [])
+            new_args = [sys.argv[0]]
+            if auto_fix:
+                new_args.append("-y")
+            if direct:
+                new_args.append("-d")
+            if ignore_network:
+                new_args.append("--ignore-network")
+            sys.argv = new_args
             verify_main()
         elif choice == "4":
             run_status_check()
@@ -229,7 +346,7 @@ def main():
         run_backup(target_repos=args.repos if args.repos else None, direct_import=args.direct, ignore_network=args.ignore_network)
     else:
         # Fallback to interactive mode
-        interactive_menu()
+        interactive_menu(args)
 
 if __name__ == "__main__":
     main()

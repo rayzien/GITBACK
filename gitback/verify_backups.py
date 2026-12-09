@@ -16,6 +16,7 @@ from rich.console import Console
 from rich.table import Table
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
 from rich.panel import Panel
+from .network import run_with_network_pause
 
 console = Console()
 
@@ -48,12 +49,24 @@ def ensure_auth():
     except Exception:
         pass
 
-def run_cmd(cmd, check=False):
-    try:
-        res = subprocess.run(cmd, check=check, capture_output=True, text=True, encoding="utf-8", errors="replace")
-        return res.stdout.strip() if res.stdout else ""
-    except Exception:
-        return ""
+def run_cmd(cmd, check=False, retries=3):
+    def _exec_once():
+        try:
+            res = subprocess.run(cmd, check=False, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            return res.returncode, res.stdout or "", res.stderr or ""
+        except OSError as exc:
+            return 1, "", str(exc)
+
+    code, out, _ = run_with_network_pause(
+        _exec_once,
+        retries=retries,
+        on_pause=lambda: console.print("\n[bold red]Network lost during verification! Pausing until connection is back...[/bold red]"),
+        on_resume=lambda elapsed: console.print(f"[bold green]Network restored after {elapsed:.0f}s! Resuming verification...[/bold green]"),
+        stop_on_non_network=not check,
+    )
+    if code != 0 and check:
+        sys.exit(code)
+    return out.strip() if out else ""
 
 def sanitize_glab_name(name):
     """GitLab strictly forbids repo names starting/ending with hyphens, dots, or underscores, or having sequential hyphens."""
@@ -210,9 +223,9 @@ def main():
             from .backup_script import run_backup
             run_backup(target_repos=target_repos, direct_import=args.direct, ignore_network=args.ignore_network)
             console.print("\n[bold green]Targeted backup complete! Running re-verification...[/bold green]\n")
-            subprocess.run([sys.executable, __file__, "--yes", "-d"] + (["--ignore-network"] if args.ignore_network else []))
+            subprocess.run([sys.executable, "-m", "gitback.verify_backups", "--yes", "-d"] + (["--ignore-network"] if args.ignore_network else []))
         else:
-            console.print("\n[yellow]Skipped targeted backup. You can run `python verify_backups.py -y` anytime to perform automated backup.[/yellow]")
+            console.print("\n[yellow]Skipped targeted backup. You can run `gitback verify -y` anytime to perform automated backup.[/yellow]")
     else:
         console.print("\n[bold green]Verification Complete! 100% of your code and releases are safely backed up on GitLab![/bold green]")
 
