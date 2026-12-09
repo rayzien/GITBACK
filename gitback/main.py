@@ -15,6 +15,7 @@ if sys.platform == "win32":
 
 from rich.console import Console, Group
 from rich.live import Live
+from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -85,6 +86,62 @@ def _is_active_backup_cmdline(cmdline, pid=None, runtime_pid=None):
     return has_backup_intent
 
 
+def _is_runtime_process_alive(pid):
+    """Fast O(1) liveness check for a known gitback/python runtime PID without spawning WMI."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            k32.GetExitCodeProcess.restype = wintypes.BOOL
+            k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+            k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = wintypes.DWORD()
+                if not k32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) or exit_code.value != STILL_ACTIVE:
+                    return False
+                buf = ctypes.create_unicode_buffer(512)
+                size = wintypes.DWORD(len(buf))
+                if k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                    exe_name = os.path.basename(buf.value).lower()
+                    return exe_name in ("gitback.exe", "python.exe", "git.exe")
+                return True
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _runtime_pid_entries(runtime):
+    """Return synthetic process list entry when runtime state holds a verified live PID."""
+    if not isinstance(runtime, dict):
+        return []
+    rt_pid = runtime.get("pid")
+    if _is_runtime_process_alive(rt_pid):
+        repo = runtime.get("repo") or "active repo"
+        return [f"PID {rt_pid} (active): {repo}"]
+    return []
+
+
 def _get_running_gitback_processes():
     """Return a list of currently running gitback/git-mirror processes."""
     procs = []
@@ -100,7 +157,7 @@ def _get_running_gitback_processes():
                 "($_.ProcessId -ne $PID) "
                 "} | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress"
             ]
-            res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
+            res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
             if res.returncode == 0 and res.stdout.strip():
                 data = json.loads(res.stdout.strip())
                 if isinstance(data, dict):
@@ -126,6 +183,8 @@ def _get_running_gitback_processes():
                         procs.append(f"PID {pid_str} ({comm}): {cmdline[:70]}")
     except Exception:
         pass
+    if not procs:
+        return _runtime_pid_entries(runtime)
     return procs
 
 
@@ -218,16 +277,16 @@ def _build_status_table(gh_user, glab_user, backup_dir, total_gh_repos, running_
     return table
 
 
-def _build_live_log_panel(runtime):
+def _build_live_log_panel(runtime, max_lines=12):
     """Render recent real-time log entries in a bordered panel safely."""
     logs = runtime.get("logs") if isinstance(runtime, dict) else None
     if logs:
         body = Text()
-        for idx, line in enumerate(logs[-12:]):
+        for idx, line in enumerate(logs[-max_lines:]):
             if idx > 0:
                 body.append("\n")
             s = str(line)
-            if " [x] " in s or "[MISSING]" in s:
+            if " [x] " in s or "[MISSING]" in s or "[ERROR]" in s:
                 style = "red"
             elif " [!] " in s or "[SKIPPED]" in s:
                 style = "yellow"
@@ -289,10 +348,19 @@ def run_status_check():
     console.print()
 
 
+def _resolve_active_state():
+    """Return (running_procs, validated_runtime) using fast PID liveness before WMI scan."""
+    runtime_raw = read_runtime_state()
+    fast_procs = _runtime_pid_entries(runtime_raw)
+    if fast_procs:
+        return fast_procs, runtime_raw
+    running_procs = _get_running_gitback_processes()
+    return running_procs, _validate_runtime_state(runtime_raw, running_procs)
+
+
 def trigger_skip():
     """Send a skip signal for the currently active repository."""
-    running_procs = _get_running_gitback_processes()
-    runtime = _validate_runtime_state(read_runtime_state(), running_procs)
+    running_procs, runtime = _resolve_active_state()
     if not running_procs:
         console.print("[bold red]No active backup or verification process is running.[/bold red]")
         return False
@@ -300,7 +368,7 @@ def trigger_skip():
     if not request_skip(repo=target_repo):
         console.print("[bold red]Failed to send skip signal.[/bold red]")
         return False
-    label = target_repo or "current repository"
+    label = escape_markup(str(target_repo or "current repository"))
     console.print(f"[bold yellow]Skip signal sent for: {label}[/bold yellow]")
     return True
 
@@ -309,7 +377,7 @@ def run_live_progress():
     import time
     console.print("\n[bold blue]Starting Live Backup Progress Monitor...[/bold blue]\n")
     gh_user, glab_user, backup_dir, total_gh_repos = _get_status_context()
-    cached_procs = _get_running_gitback_processes()
+    cached_procs, _ = _resolve_active_state()
     cached_online = is_network_available(timeout=1.5)
     last_notice = ""
     notice_until = 0.0
@@ -324,7 +392,7 @@ def run_live_progress():
             running_procs=cached_procs,
             net_online=cached_online,
         )
-        log_panel = _build_live_log_panel(runtime)
+        log_panel = _build_live_log_panel(runtime, max_lines=6)
         controls = Text.from_markup(
             "[bold yellow]Controls:[/] Press [bold green][S][/] to skip active repo | Press [bold red][Ctrl+C][/] to exit"
         )
@@ -340,12 +408,12 @@ def run_live_progress():
             while True:
                 time.sleep(0.2)
                 if poll_skip_key():
-                    cached_procs = _get_running_gitback_processes()
-                    runtime = _validate_runtime_state(read_runtime_state(), cached_procs)
+                    cached_procs, runtime = _resolve_active_state()
                     if cached_procs:
                         target_repo = runtime.get("repo") if runtime else None
                         if request_skip(repo=target_repo):
-                            last_notice = f"[bold yellow][SKIP] Requested skip for: {target_repo or 'current repo'}[/bold yellow]"
+                            safe_label = escape_markup(str(target_repo or "current repo"))
+                            last_notice = f"[bold yellow][SKIP] Requested skip for: {safe_label}[/bold yellow]"
                         else:
                             last_notice = "[bold red]Failed to write skip signal.[/bold red]"
                     else:
@@ -357,7 +425,7 @@ def run_live_progress():
                 now = time.monotonic()
                 if now - last_probe >= 2.0:
                     last_probe = now
-                    cached_procs = _get_running_gitback_processes()
+                    cached_procs, _ = _resolve_active_state()
                     cached_online = is_network_available(timeout=1.5)
                     if (total_gh_repos == 0 or "[bold red]" in str(glab_user)) and cached_online:
                         gh_user, glab_user, backup_dir, total_gh_repos = _get_status_context()
