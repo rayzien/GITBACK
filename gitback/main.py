@@ -13,16 +13,17 @@ if sys.platform == "win32":
     except AttributeError:
         pass
 
-from rich.console import Console
+from rich.console import Console, Group
 from rich.live import Live
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 from rich.prompt import Prompt, Confirm
 
 console = Console()
 
 from .backup_script import run_backup, ensure_auth, GLAB_CMD, get_github_user
-from .network import is_network_available, read_runtime_state
+from .network import cbreak_stdin, is_network_available, poll_skip_key, read_runtime_state, request_skip
 from .verify_backups import main as verify_main
 
 def _is_active_backup_cmdline(cmdline, pid=None, runtime_pid=None):
@@ -53,7 +54,7 @@ def _is_active_backup_cmdline(cmdline, pid=None, runtime_pid=None):
         return pid is not None and runtime_pid is not None and int(pid) == int(runtime_pid)
 
     backup_flags = {"-b", "--backup", "-v", "--verify", "-r", "--repos", "-d", "--direct", "backup", "verify"}
-    monitor_flags = {"status", "progress", "-s", "--status", "-h", "--help"}
+    monitor_flags = {"status", "progress", "skip", "-s", "--status", "-h", "--help"}
     skip_repo_values = False
     has_backup_intent = False
     for a in args:
@@ -63,9 +64,10 @@ def _is_active_backup_cmdline(cmdline, pid=None, runtime_pid=None):
                 skip_repo_values = False
             else:
                 continue
-        if low in ("-r", "--repos"):
+        if low in ("-r", "--repos", "--skip"):
             skip_repo_values = True
-            has_backup_intent = True
+            if low in ("-r", "--repos"):
+                has_backup_intent = True
             continue
         if low in monitor_flags:
             return False
@@ -154,12 +156,14 @@ def _validate_runtime_state(runtime, running_procs):
     return None
 
 
-def _build_status_table(gh_user, glab_user, backup_dir, total_gh_repos):
+def _build_status_table(gh_user, glab_user, backup_dir, total_gh_repos, running_procs=None, net_online=None):
     mirror_dirs = [os.path.join(backup_dir, f) for f in os.listdir(backup_dir) if f.endswith(".git")] if os.path.exists(backup_dir) else []
     local_mirrors_count = len(mirror_dirs)
 
-    net_online = is_network_available(timeout=1.5)
-    running_procs = _get_running_gitback_processes()
+    if net_online is None:
+        net_online = is_network_available(timeout=1.5)
+    if running_procs is None:
+        running_procs = _get_running_gitback_processes()
     runtime = _validate_runtime_state(read_runtime_state(), running_procs)
 
     active_repo = None
@@ -191,10 +195,40 @@ def _build_status_table(gh_user, glab_user, backup_dir, total_gh_repos):
     else:
         table.add_row("Running Backups", "[bold red]IDLE (No active backup process)[/bold red]")
 
+    if runtime and runtime.get("detail"):
+        detail_txt = Text(str(runtime["detail"]), style="bold cyan")
+        if runtime.get("step_line"):
+            detail_txt.append("\n" + str(runtime["step_line"]), style="dim")
+        table.add_row("Current Operation", detail_txt)
+    if runtime and runtime.get("step_pct") is not None:
+        table.add_row("Operation Progress", _render_progress_bar(runtime["step_pct"], 100))
     if runtime and runtime.get("total"):
         table.add_row("Current Run Progress", _render_progress_bar(runtime.get("done", 0), runtime["total"]))
     table.add_row("Backup Progress", _render_progress_bar(local_mirrors_count, total_gh_repos))
     return table
+
+
+def _build_live_log_panel(runtime):
+    """Render recent real-time log entries in a bordered panel safely."""
+    logs = runtime.get("logs") if isinstance(runtime, dict) else None
+    if logs:
+        body = Text()
+        for idx, line in enumerate(logs[-12:]):
+            if idx > 0:
+                body.append("\n")
+            s = str(line)
+            if " [x] " in s or "[MISSING]" in s:
+                style = "red"
+            elif " [!] " in s or "[SKIPPED]" in s:
+                style = "yellow"
+            else:
+                style = "green"
+            body.append(s, style=style)
+    elif runtime:
+        body = Text("Waiting for detailed log events from active backup...", style="dim")
+    else:
+        body = Text("No active backup log stream.", style="dim")
+    return Panel(body, title="[bold blue]Live Activity Log[/bold blue]", border_style="blue")
 
 
 def _get_status_context():
@@ -228,27 +262,97 @@ def _get_status_context():
 def run_status_check():
     console.print("\n[bold blue]Checking System Status, Live Backups & Credentials...[/bold blue]\n")
     gh_user, glab_user, backup_dir, total_gh_repos = _get_status_context()
-    console.print(_build_status_table(gh_user, glab_user, backup_dir, total_gh_repos))
+    running_procs = _get_running_gitback_processes()
+    net_online = is_network_available(timeout=1.5)
+    runtime = _validate_runtime_state(read_runtime_state(), running_procs)
+    console.print(_build_status_table(gh_user, glab_user, backup_dir, total_gh_repos, running_procs=running_procs, net_online=net_online))
+    if runtime:
+        console.print(_build_live_log_panel(runtime))
     console.print()
+
+
+def trigger_skip():
+    """Send a skip signal for the currently active repository."""
+    running_procs = _get_running_gitback_processes()
+    runtime = _validate_runtime_state(read_runtime_state(), running_procs)
+    if not running_procs:
+        console.print("[bold red]No active backup or verification process is running.[/bold red]")
+        return False
+    target_repo = runtime.get("repo") if runtime else None
+    if not request_skip(repo=target_repo):
+        console.print("[bold red]Failed to send skip signal.[/bold red]")
+        return False
+    label = target_repo or "current repository"
+    console.print(f"[bold yellow]Skip signal sent for: {label}[/bold yellow]")
+    return True
 
 
 def run_live_progress():
     import time
-    console.print("\n[bold blue]Starting Live Backup Progress Monitor (Press Ctrl+C to exit)...[/bold blue]\n")
+    console.print("\n[bold blue]Starting Live Backup Progress Monitor...[/bold blue]\n")
     gh_user, glab_user, backup_dir, total_gh_repos = _get_status_context()
+    cached_procs = _get_running_gitback_processes()
+    cached_online = is_network_available(timeout=1.5)
+    last_notice = ""
+    notice_until = 0.0
+
+    def _render_live():
+        runtime = _validate_runtime_state(read_runtime_state(), cached_procs)
+        table = _build_status_table(
+            gh_user,
+            glab_user,
+            backup_dir,
+            total_gh_repos,
+            running_procs=cached_procs,
+            net_online=cached_online,
+        )
+        log_panel = _build_live_log_panel(runtime)
+        controls = Text.from_markup(
+            "[bold yellow]Controls:[/] Press [bold green][S][/] to skip active repo | Press [bold red][Ctrl+C][/] to exit"
+        )
+        items = [table, log_panel, controls]
+        if last_notice and time.monotonic() < notice_until:
+            items.append(Text.from_markup(last_notice))
+        return Group(*items)
+
     try:
-        with Live(_build_status_table(gh_user, glab_user, backup_dir, total_gh_repos), refresh_per_second=1, console=console) as live:
+        with cbreak_stdin(), Live(_render_live(), refresh_per_second=4, console=console) as live:
+            last_fast = time.monotonic()
+            last_probe = last_fast
             while True:
-                time.sleep(2)
-                if (total_gh_repos == 0 or "[bold red]" in str(glab_user)) and is_network_available(timeout=1.5):
-                    gh_user, glab_user, backup_dir, total_gh_repos = _get_status_context()
-                live.update(_build_status_table(gh_user, glab_user, backup_dir, total_gh_repos))
+                time.sleep(0.2)
+                if poll_skip_key():
+                    cached_procs = _get_running_gitback_processes()
+                    runtime = _validate_runtime_state(read_runtime_state(), cached_procs)
+                    if cached_procs:
+                        target_repo = runtime.get("repo") if runtime else None
+                        if request_skip(repo=target_repo):
+                            last_notice = f"[bold yellow][SKIP] Requested skip for: {target_repo or 'current repo'}[/bold yellow]"
+                        else:
+                            last_notice = "[bold red]Failed to write skip signal.[/bold red]"
+                    else:
+                        last_notice = "[bold red]No active backup process running to skip.[/bold red]"
+                    notice_until = time.monotonic() + 5.0
+                    live.update(_render_live())
+                    continue
+
+                now = time.monotonic()
+                if now - last_probe >= 2.0:
+                    last_probe = now
+                    cached_procs = _get_running_gitback_processes()
+                    cached_online = is_network_available(timeout=1.5)
+                    if (total_gh_repos == 0 or "[bold red]" in str(glab_user)) and cached_online:
+                        gh_user, glab_user, backup_dir, total_gh_repos = _get_status_context()
+                if now - last_fast >= 0.4:
+                    last_fast = now
+                    live.update(_render_live())
     except KeyboardInterrupt:
         console.print("\n[bold green]Exited live progress monitor.[/bold green]\n")
 
 def interactive_menu(args=None):
     direct = bool(getattr(args, "direct", False))
     ignore_network = bool(getattr(args, "ignore_network", False))
+    skip_repos = getattr(args, "skip", None)
     while True:
         console.print(Panel.fit(
             "[bold cyan]GITBACK - GitHub to GitLab Backup & Sync Tool[/bold cyan]\n"
@@ -268,19 +372,20 @@ def interactive_menu(args=None):
 
         choice = Prompt.ask("Enter choice", choices=["1", "2", "d", "3", "4", "5"], default="1")
 
+        extra_skip = {"skip_repos": skip_repos} if skip_repos else {}
         if choice == "1":
             console.print("\n[bold cyan]Starting full repository backup...[/bold cyan]\n")
-            run_backup(direct_import=direct, ignore_network=ignore_network)
+            run_backup(direct_import=direct, ignore_network=ignore_network, **extra_skip)
 
         elif choice == "d":
             console.print("\n[bold cyan]Starting direct import backup (no local download)...[/bold cyan]\n")
-            run_backup(direct_import=True, ignore_network=True)
+            run_backup(direct_import=True, ignore_network=True, **extra_skip)
         elif choice == "2":
             repos_input = Prompt.ask("\nEnter repository names separated by space (e.g. repo1 repo2)")
             repos_list = [r.strip() for r in repos_input.split() if r.strip()]
             if repos_list:
                 console.print(f"\n[bold cyan]Starting targeted backup for {len(repos_list)} repositories...[/bold cyan]\n")
-                run_backup(target_repos=repos_list, direct_import=direct, ignore_network=ignore_network)
+                run_backup(target_repos=repos_list, direct_import=direct, ignore_network=ignore_network, **extra_skip)
             else:
                 console.print("[yellow]No repository names entered.[/yellow]\n")
         elif choice == "3":
@@ -293,6 +398,8 @@ def interactive_menu(args=None):
                 new_args.append("-d")
             if ignore_network:
                 new_args.append("--ignore-network")
+            if skip_repos:
+                new_args.extend(["--skip"] + skip_repos)
             sys.argv = new_args
             verify_main()
         elif choice == "4":
@@ -310,9 +417,10 @@ def main():
         description="GITBACK - Easy GitHub to GitLab Backup & Verification CLI",
         formatter_class=argparse.RawTextHelpFormatter
     )
-    parser.add_argument("command", nargs="?", choices=["status", "progress", "backup", "verify"], help="Optional subcommand (status, progress, backup, verify)")
+    parser.add_argument("command", nargs="?", choices=["status", "progress", "skip", "backup", "verify"], help="Optional subcommand (status, progress, skip, backup, verify)")
     parser.add_argument("-b", "--backup", action="store_true", help="Run backup process for GitHub repositories to GitLab")
     parser.add_argument("-r", "--repos", nargs="*", help="Specific repository names to target for backup")
+    parser.add_argument("--skip", nargs="*", help="Specific repository names to skip")
     parser.add_argument("-v", "--verify", action="store_true", help="Run verification report comparing GitHub and GitLab")
     parser.add_argument("-y", "--yes", action="store_true", help="Auto-confirm backing up missing repos when verifying")
     parser.add_argument("-s", "--status", action="store_true", help="Display system authentication and local cache status")
@@ -324,6 +432,9 @@ def main():
 
     if args.command == "progress":
         run_live_progress()
+        return
+    elif args.command == "skip":
+        trigger_skip()
         return
     elif args.command == "status":
         args.status = True
@@ -340,10 +451,11 @@ def main():
         if args.yes: new_args.append("-y")
         if args.direct: new_args.append("-d")
         if args.ignore_network: new_args.append("--ignore-network")
+        if args.skip: new_args.extend(["--skip"] + args.skip)
         sys.argv = new_args
         verify_main()
     elif args.backup or args.repos:
-        run_backup(target_repos=args.repos if args.repos else None, direct_import=args.direct, ignore_network=args.ignore_network)
+        run_backup(target_repos=args.repos if args.repos else None, direct_import=args.direct, ignore_network=args.ignore_network, skip_repos=args.skip)
     else:
         # Fallback to interactive mode
         interactive_menu(args)

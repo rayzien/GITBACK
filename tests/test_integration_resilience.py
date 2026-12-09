@@ -57,10 +57,14 @@ def test_backup_logger_run_command_pauses_and_resumes_on_network_drop(tmp_path):
     assert not state_file.exists()
 
 
-def test_backup_logger_handles_popen_oserror():
+def test_backup_logger_handles_popen_oserror(tmp_path):
+    state_file = tmp_path / "state.json"
+    skip_file = tmp_path / "skip.json"
     with patch.object(logger_mod.subprocess, "Popen", side_effect=FileNotFoundError("git missing")), \
          patch("gitback.network.is_network_available", return_value=True), \
-         patch("gitback.network.time.sleep", return_value=None):
+         patch("gitback.network.time.sleep", return_value=None), \
+         patch.object(network_mod, "DEFAULT_STATE_PATH", str(state_file)), \
+         patch.object(network_mod, "DEFAULT_SKIP_PATH", str(skip_file)):
         with logger_mod.BackupLogger(total_repos=1) as bl:
             code, out = bl.run_command(["git", "status"], description="Missing binary", network_pause=True)
 

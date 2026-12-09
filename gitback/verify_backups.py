@@ -1,8 +1,10 @@
+from contextvars import ContextVar
 import os
 import sys
 import json
 import subprocess
 import argparse
+import time
 
 if sys.platform == "win32":
     try:
@@ -16,9 +18,21 @@ from rich.console import Console
 from rich.table import Table
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
 from rich.panel import Panel
-from .network import run_with_network_pause
+from rich.text import Text
+from .network import (
+    SkipRequested,
+    cbreak_stdin,
+    clear_runtime_state,
+    clear_skip,
+    consume_skip,
+    poll_skip_key,
+    run_subprocess_abortable,
+    run_with_network_pause,
+    write_runtime_state,
+)
 
 console = Console()
+_verify_ctx = ContextVar("_verify_ctx", default=None)
 
 def get_glab_cmd():
     glab_in_path = shutil.which("glab")
@@ -50,19 +64,51 @@ def ensure_auth():
         pass
 
 def run_cmd(cmd, check=False, retries=3):
+    ctx = _verify_ctx.get()
+    repo_name = ctx["repo"] if ctx else None
+    abort_fn = (lambda r=repo_name: poll_skip_key() or consume_skip(r)) if ctx else None
+
     def _exec_once():
-        try:
-            res = subprocess.run(cmd, check=False, capture_output=True, text=True, encoding="utf-8", errors="replace")
-            return res.returncode, res.stdout or "", res.stderr or ""
-        except OSError as exc:
-            return 1, "", str(exc)
+        return run_subprocess_abortable(
+            cmd,
+            check=False,
+            capture_output=True,
+            abort_check=abort_fn,
+            run_fn=subprocess.run,
+            popen_cls=subprocess.Popen,
+        )
+
+    def _on_pause():
+        if ctx:
+            write_runtime_state({
+                "state": "PAUSED_NETWORK",
+                "repo": ctx["repo"],
+                "done": ctx["done"],
+                "total": ctx["total"],
+                "detail": ctx.get("detail"),
+                "logs": list(ctx.get("logs", [])),
+            })
+        console.print("\n[bold red]Network lost during verification! Pausing until connection is back...[/bold red]")
+
+    def _on_resume(elapsed):
+        if ctx:
+            write_runtime_state({
+                "state": "RUNNING",
+                "repo": ctx["repo"],
+                "done": ctx["done"],
+                "total": ctx["total"],
+                "detail": ctx.get("detail"),
+                "logs": list(ctx.get("logs", [])),
+            })
+        console.print(f"[bold green]Network restored after {elapsed:.0f}s! Resuming verification...[/bold green]")
 
     code, out, _ = run_with_network_pause(
         _exec_once,
         retries=retries,
-        on_pause=lambda: console.print("\n[bold red]Network lost during verification! Pausing until connection is back...[/bold red]"),
-        on_resume=lambda elapsed: console.print(f"[bold green]Network restored after {elapsed:.0f}s! Resuming verification...[/bold green]"),
+        on_pause=_on_pause,
+        on_resume=_on_resume,
         stop_on_non_network=not check,
+        abort_check=abort_fn,
     )
     if code != 0 and check:
         sys.exit(code)
@@ -99,6 +145,7 @@ def main():
     parser.add_argument("-y", "--yes", action="store_true", help="Automatically confirm backing up missing repositories")
     parser.add_argument("-d", "--direct", action="store_true", help="Use direct import for fixing missing backups")
     parser.add_argument("--ignore-network", action="store_true", help="Ignore network limits")
+    parser.add_argument("--skip", nargs="*", help="Specific repository names to skip")
 
     args = parser.parse_args()
 
@@ -135,6 +182,9 @@ def main():
         sys.exit(1)
         
     repos = json.loads(gh_repos_json)
+    if args.skip:
+        skip_set = set(args.skip)
+        repos = [r for r in repos if r["name"] not in skip_set]
     
     table = Table(title="Backup Verification Report")
     table.add_column("Repository", justify="left", style="cyan")
@@ -143,53 +193,103 @@ def main():
     
     missing_repos = []
     missing_releases_dict = {}
+    skipped_repos = []
+    recent_logs = []
 
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[progress.description]{task.description}"),
-        BarColumn(),
-        TaskProgressColumn(),
-        console=console,
-    ) as progress:
-        task = progress.add_task("[cyan]Verifying backups...", total=len(repos))
-        
-        for repo in repos:
-            name = repo["name"]
-            progress.update(task, description=f"[cyan]Verifying {name}...")
-            
-            glab_repo_name = sanitize_glab_name(name)
-            
-            # Check if repo exists on GitLab
-            glab_repo_check = run_cmd([GLAB_CMD, "api", f"/projects/{glab_user}%2F{glab_repo_name}"])
-            if "message" in glab_repo_check and "404" in glab_repo_check:
-                repo_status = "[red][MISSING][/red]"
-                missing_repos.append(name)
-                release_status = "-"
-            else:
-                repo_status = "[green][SYNCED][/green]"
-                
-                # Check Releases
-                gh_releases_json = run_cmd(["gh", "release", "list", "-R", f"{github_user}/{name}", "--json", "tagName", "--limit", "1000"])
-                if gh_releases_json:
-                    gh_releases = json.loads(gh_releases_json)
-                    if gh_releases:
-                        gh_tags = [r["tagName"] for r in gh_releases]
-                        glab_tags = get_all_glab_releases(glab_user, glab_repo_name)
-                            
-                        missing_tags = [t for t in gh_tags if t not in glab_tags]
-                        
-                        if missing_tags:
-                            release_status = f"[red][MISSING {len(missing_tags)}/{len(gh_tags)}][/red]"
-                            missing_releases_dict[name] = missing_tags
-                        else:
-                            release_status = f"[green][SYNCED {len(gh_tags)}/{len(gh_tags)}][/green]"
+    def _push_verify_log(tag, text, repo_name, idx):
+        entry = f"[{time.strftime('%H:%M:%S')}] {tag} {text}"
+        recent_logs[:] = (recent_logs + [entry])[-15:]
+        write_runtime_state({
+            "state": "RUNNING",
+            "repo": repo_name,
+            "done": idx + 1,
+            "total": len(repos),
+            "detail": text,
+            "logs": list(recent_logs),
+        })
+
+    clear_skip()
+    try:
+        with cbreak_stdin(), Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            TaskProgressColumn(),
+            console=console,
+        ) as progress:
+            task = progress.add_task("[cyan]Verifying backups...", total=len(repos))
+
+            for idx, repo in enumerate(repos):
+                name = repo["name"]
+                detail_msg = f"Verifying {name} against GitLab mirror & releases..."
+                write_runtime_state({
+                    "state": "RUNNING",
+                    "repo": name,
+                    "done": idx,
+                    "total": len(repos),
+                    "detail": detail_msg,
+                    "logs": list(recent_logs),
+                })
+                progress.update(task, description=f"[cyan]Verifying {name}... [bold yellow](Press [S] to skip)[/]")
+                tok = _verify_ctx.set({
+                    "repo": name,
+                    "done": idx,
+                    "total": len(repos),
+                    "detail": detail_msg,
+                    "logs": recent_logs,
+                })
+                try:
+                    if poll_skip_key() or consume_skip(name):
+                        raise SkipRequested(name)
+
+                    glab_repo_name = sanitize_glab_name(name)
+
+                    # Check if repo exists on GitLab
+                    glab_repo_check = run_cmd([GLAB_CMD, "api", f"/projects/{glab_user}%2F{glab_repo_name}"])
+                    if "message" in glab_repo_check and "404" in glab_repo_check:
+                        repo_status = "[red][MISSING][/red]"
+                        missing_repos.append(name)
+                        release_status = "-"
                     else:
-                        release_status = "[dim]No Releases[/dim]"
-                else:
-                    release_status = "[dim]No Releases[/dim]"
-                    
-            table.add_row(name, repo_status, release_status)
-            progress.advance(task)
+                        repo_status = "[green][SYNCED][/green]"
+
+                        # Check Releases
+                        gh_releases_json = run_cmd(["gh", "release", "list", "-R", f"{github_user}/{name}", "--json", "tagName", "--limit", "1000"])
+                        if gh_releases_json:
+                            gh_releases = json.loads(gh_releases_json)
+                            if gh_releases:
+                                gh_tags = [r["tagName"] for r in gh_releases]
+                                glab_tags = get_all_glab_releases(glab_user, glab_repo_name)
+
+                                missing_tags = [t for t in gh_tags if t not in glab_tags]
+
+                                if missing_tags:
+                                    release_status = f"[red][MISSING {len(missing_tags)}/{len(gh_tags)}][/red]"
+                                    missing_releases_dict[name] = missing_tags
+                                else:
+                                    release_status = f"[green][SYNCED {len(gh_tags)}/{len(gh_tags)}][/green]"
+                            else:
+                                release_status = "[dim]No Releases[/dim]"
+                        else:
+                            release_status = "[dim]No Releases[/dim]"
+
+                    plain_repo = Text.from_markup(repo_status).plain
+                    plain_rel = Text.from_markup(release_status).plain
+                    log_tag = "[x]" if "MISSING" in plain_repo or "MISSING" in plain_rel else "[i]"
+                    _push_verify_log(log_tag, f"{name}: {plain_repo} | {plain_rel}", name, idx)
+                except SkipRequested:
+                    repo_status = "[yellow][SKIPPED][/yellow]"
+                    release_status = "-"
+                    skipped_repos.append(name)
+                    _push_verify_log("[!]", f"{name}: [SKIPPED] by user request", name, idx)
+                finally:
+                    _verify_ctx.reset(tok)
+
+                table.add_row(name, repo_status, release_status)
+                progress.advance(task)
+    finally:
+        clear_skip()
+        clear_runtime_state()
 
     console.print(table)
     
@@ -221,13 +321,24 @@ def main():
         if do_backup:
             console.print("\n[bold cyan]Starting targeted backup for missing repositories/releases...[/bold cyan]\n")
             from .backup_script import run_backup
-            run_backup(target_repos=target_repos, direct_import=args.direct, ignore_network=args.ignore_network)
+            run_backup(target_repos=target_repos, direct_import=args.direct, ignore_network=args.ignore_network, skip_repos=args.skip)
             console.print("\n[bold green]Targeted backup complete! Running re-verification...[/bold green]\n")
-            subprocess.run([sys.executable, "-m", "gitback.verify_backups", "--yes", "-d"] + (["--ignore-network"] if args.ignore_network else []))
+            reverify_cmd = [sys.executable, "-m", "gitback.verify_backups", "--yes", "-d"]
+            if args.ignore_network:
+                reverify_cmd.append("--ignore-network")
+            if args.skip:
+                reverify_cmd.extend(["--skip"] + args.skip)
+            subprocess.run(reverify_cmd)
         else:
             console.print("\n[yellow]Skipped targeted backup. You can run `gitback verify -y` anytime to perform automated backup.[/yellow]")
     else:
-        console.print("\n[bold green]Verification Complete! 100% of your code and releases are safely backed up on GitLab![/bold green]")
+        if skipped_repos:
+            console.print(
+                f"\n[bold yellow]Verification Complete with {len(skipped_repos)} skipped repo(s) "
+                f"({', '.join(skipped_repos)}). All verified repositories are backed up on GitLab.[/bold yellow]"
+            )
+        else:
+            console.print("\n[bold green]Verification Complete! 100% of your code and releases are safely backed up on GitLab![/bold green]")
 
 if __name__ == "__main__":
     main()

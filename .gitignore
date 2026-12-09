@@ -4,4 +4,5 @@ credentials/
 .env
 gitback.egg-info/
 .gitback_state.json
+.gitback_skip
 .pytest_cache/
