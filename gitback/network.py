@@ -20,6 +20,15 @@ DEFAULT_SKIP_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     ".gitback_skip",
 )
+GLAB_CONFIG_PATHS = tuple(
+    os.path.join(base, "glab-cli", "config.yml")
+    for base in (
+        os.environ.get("LOCALAPPDATA"),
+        os.environ.get("APPDATA"),
+        os.path.join(os.path.expanduser("~"), ".config"),
+    )
+    if base
+)
 
 
 class SkipRequested(Exception):
@@ -65,6 +74,19 @@ _TRANSIENT_HTTP_RE = re.compile(
     re.IGNORECASE,
 )
 
+_OAUTH_EXPIRED_PATTERNS = (
+    "invalid_token",
+    "token is expired",
+    "expired_oauth_token",
+)
+
+_RATE_LIMIT_PATTERNS = (
+    "http 429",
+    "429 too many requests",
+    "rate limit exceeded",
+    "too many times",
+)
+
 
 def is_network_available(hosts=DEFAULT_HOSTS, timeout=3.0):
     """Return True if TCP connections succeed to all required remote hosts."""
@@ -85,6 +107,52 @@ def is_network_error(output):
     if any(pattern in lowered for pattern in _NETWORK_ERROR_PATTERNS):
         return True
     return bool(_TRANSIENT_HTTP_RE.search(output))
+
+
+def is_glab_auth_expired_error(output):
+    """Return True when output indicates an expired GitLab OAuth2 access token."""
+    if not output:
+        return False
+    lowered = output.lower()
+    return any(pattern in lowered for pattern in _OAUTH_EXPIRED_PATTERNS)
+
+
+def is_rate_limit_error(output):
+    """Return True when output indicates a remote API rate limit (HTTP 429)."""
+    if not output:
+        return False
+    lowered = output.lower()
+    return any(pattern in lowered for pattern in _RATE_LIMIT_PATTERNS)
+
+
+def refresh_glab_oauth_if_expired(config_paths=None):
+    """Reset stale local glab OAuth2 expiry timestamp so glab refreshes using its keyring refresh token."""
+    candidates = config_paths if config_paths is not None else GLAB_CONFIG_PATHS
+    updated = False
+    for path in candidates:
+        if not path or not os.path.exists(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                content = fh.read()
+        except OSError:
+            continue
+        if not re.search(r'^\s*is_oauth2:\s*"?true"?\s*$', content, re.MULTILINE | re.IGNORECASE):
+            continue
+        new_content, count = re.subn(
+            r'^(\s*oauth2_expiry_date:\s*)"?(?!2020-01-01T00:00:00Z\b)[^"\r\n]+"?(\s*)$',
+            r'\1"2020-01-01T00:00:00Z"\2',
+            content,
+            flags=re.MULTILINE,
+        )
+        if count > 0 and new_content != content:
+            try:
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(new_content)
+                updated = True
+            except OSError:
+                pass
+    return updated
 
 
 def _resolve_state_path(path):
@@ -472,6 +540,7 @@ def run_with_network_pause(
     probe = check_fn or is_network_available
     failures = 0
     max_attempts = max(1, retries)
+    auth_refreshed = False
 
     while True:
         wait_for_network(
@@ -489,6 +558,12 @@ def run_with_network_pause(
         if abort_check and abort_check():
             raise SkipRequested()
 
+        combined = f"{stdout or ''}\n{stderr or ''}"
+        if not auth_refreshed and is_glab_auth_expired_error(combined):
+            auth_refreshed = True
+            if refresh_glab_oauth_if_expired():
+                continue
+
         if not probe():
             wait_for_network(
                 on_pause=on_pause,
@@ -502,12 +577,13 @@ def run_with_network_pause(
             failures = 0
             continue
 
-        combined = f"{stdout or ''}\n{stderr or ''}"
-        if stop_on_non_network and not is_network_error(combined):
+        is_rl = is_rate_limit_error(combined)
+        if stop_on_non_network and not is_network_error(combined) and not is_rl:
             return code, stdout, stderr
 
         failures += 1
         if failures >= max_attempts:
             return code, stdout, stderr
-        if retry_delay > 0:
-            sleep_abortable(retry_delay, sleep_fn=sleep_fn, abort_check=abort_check, step=0.2)
+        delay = max(retry_delay, 10.0) if (is_rl and sleep_fn is None and retry_delay > 0) else retry_delay
+        if delay > 0:
+            sleep_abortable(delay, sleep_fn=sleep_fn, abort_check=abort_check, step=0.2)

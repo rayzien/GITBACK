@@ -350,3 +350,136 @@ def test_push_with_protected_branch_retries_even_on_final_attempt(tmp_path):
 
     assert len(push_calls) == 4
 
+
+def test_refresh_glab_oauth_if_expired_resets_expiry_date(tmp_path):
+    cfg = tmp_path / "config.yml"
+    cfg.write_text(
+        "hosts:\n    gitlab.com:\n        user: thefeonix14\n        is_oauth2: \"true\"\n"
+        "        oauth2_expiry_date: \"2026-12-09T17:54:32+05:30\"\n",
+        encoding="utf-8",
+    )
+    updated = network_mod.refresh_glab_oauth_if_expired(config_paths=[str(cfg)])
+    assert updated is True
+    text = cfg.read_text(encoding="utf-8")
+    assert 'oauth2_expiry_date: "2020-01-01T00:00:00Z"' in text
+    assert network_mod.refresh_glab_oauth_if_expired(config_paths=[str(cfg)]) is False
+
+
+def test_backup_script_and_verify_auto_refresh_expired_glab_oauth_and_retry(tmp_path):
+    cfg = tmp_path / "config.yml"
+    cfg.write_text(
+        "hosts:\n    gitlab.com:\n        is_oauth2: \"true\"\n"
+        "        oauth2_expiry_date: \"2026-12-09T17:54:32+05:30\"\n",
+        encoding="utf-8",
+    )
+    calls = []
+
+    def fake_run(cmd, check=False, capture_output=True, text=True, encoding="utf-8", errors="replace"):
+        calls.append(cmd)
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout='{"error":"invalid_token","error_description":"Token is expired."}',
+                stderr="glab: HTTP 401",
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"username":"thefeonix14"}', stderr="")
+
+    with patch.object(verify_mod.subprocess, "run", side_effect=fake_run), \
+         patch("gitback.network.is_network_available", return_value=True), \
+         patch("gitback.network.GLAB_CONFIG_PATHS", [str(cfg)]):
+        out = verify_mod.run_cmd([verify_mod.GLAB_CMD, "api", "user"])
+
+    assert '"thefeonix14"' in out
+    assert len(calls) == 2
+    assert 'oauth2_expiry_date: "2020-01-01T00:00:00Z"' in cfg.read_text(encoding="utf-8")
+
+
+def test_verify_backups_does_not_mark_rate_limited_or_error_repo_as_synced(tmp_path):
+    skip_file = tmp_path / ".gitback_skip"
+    state_file = tmp_path / ".gitback_state.json"
+
+    def fake_run(cmd, check=False, capture_output=True, text=True, encoding="utf-8", errors="replace"):
+        if cmd[:3] == ["gh", "api", "user"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="pheonix14\n", stderr="")
+        if "api" in cmd and cmd[-1] == "user":
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"username": "thefeonix14"}', stderr="")
+        if cmd[:3] == ["gh", "repo", "list"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout='[{"name": "throttled-repo"}]', stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="Rate limit exceeded", stderr="glab: HTTP 429")
+
+    out_buf = StringIO()
+    test_console = verify_mod.Console(file=out_buf, force_terminal=False, width=120)
+
+    with patch.object(verify_mod, "ensure_auth"), \
+         patch.object(verify_mod, "console", test_console), \
+         patch.object(verify_mod.subprocess, "run", side_effect=fake_run), \
+         patch("gitback.network.is_network_available", return_value=True), \
+         patch("gitback.network.time.sleep", return_value=None), \
+         patch.object(network_mod, "DEFAULT_SKIP_PATH", str(skip_file)), \
+         patch.object(network_mod, "DEFAULT_STATE_PATH", str(state_file)), \
+         patch.object(sys, "argv", ["gitback.verify_backups"]):
+        verify_mod.main()
+
+    rendered = out_buf.getvalue()
+    assert "[SYNCED]" not in rendered
+    assert "[ERROR]" in rendered
+
+
+def test_status_context_recovers_expired_glab_token_and_reports_rate_limit():
+    responses = [
+        subprocess.CompletedProcess([], 1, stdout='{"error":"invalid_token"}', stderr="glab: HTTP 401"),
+        subprocess.CompletedProcess([], 0, stdout='{"username":"thefeonix14"}', stderr=""),
+        subprocess.CompletedProcess([], 0, stdout="[]", stderr=""),
+    ]
+
+    with patch("gitback.main.ensure_auth"), \
+         patch("gitback.main.get_github_user", return_value="pheonix14"), \
+         patch("gitback.main.refresh_glab_oauth_if_expired", return_value=True) as mock_refresh, \
+         patch("gitback.main.subprocess.run", side_effect=responses):
+        _, glab_user, _, _ = main_mod._get_status_context()
+
+    assert glab_user == "thefeonix14"
+    mock_refresh.assert_called_once()
+
+    rl_responses = [
+        subprocess.CompletedProcess([], 1, stdout="Rate limit exceeded", stderr="glab: HTTP 429"),
+        subprocess.CompletedProcess([], 0, stdout="[]", stderr=""),
+    ]
+    with patch("gitback.main.ensure_auth"), \
+         patch("gitback.main.get_github_user", return_value="pheonix14"), \
+         patch("gitback.main.subprocess.run", side_effect=rl_responses):
+        _, glab_user_rl, _, _ = main_mod._get_status_context()
+
+    assert "Rate Limited" in glab_user_rl
+
+
+def test_pat_config_untouched_and_ensure_gitlab_repo_returns_false_on_429(tmp_path):
+    pat_cfg = tmp_path / "pat_config.yml"
+    original = "hosts:\n    gitlab.com:\n        user: thefeonix14\n        oauth2_expiry_date: \"2026-12-09T17:54:32+05:30\"\n"
+    pat_cfg.write_text(original, encoding="utf-8")
+
+    assert network_mod.refresh_glab_oauth_if_expired(config_paths=[str(pat_cfg)]) is False
+    assert pat_cfg.read_text(encoding="utf-8") == original
+
+    with patch.object(backup_script.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, stdout="Rate limit exceeded", stderr="glab: HTTP 429")), \
+         patch("gitback.network.is_network_available", return_value=True), \
+         patch("gitback.network.time.sleep", return_value=None):
+        assert backup_script.ensure_gitlab_repo("thefeonix14", "demo-repo") is False
+
+    # Persistent 401 stops cleanly after 1 refresh attempt (2 total exec_fn calls when stop_on_non_network=True).
+    oauth_cfg = tmp_path / "oauth.yml"
+    oauth_cfg.write_text('is_oauth2: "true"\noauth2_expiry_date: "2026-12-09T17:54:32+05:30"\n', encoding="utf-8")
+    attempts = []
+
+    def persistent_401():
+        attempts.append(1)
+        return 1, '{"error":"invalid_token"}', "glab: HTTP 401"
+
+    with patch("gitback.network.GLAB_CONFIG_PATHS", [str(oauth_cfg)]), \
+         patch("gitback.network.is_network_available", return_value=True):
+        code, _, _ = network_mod.run_with_network_pause(persistent_401, retries=3, stop_on_non_network=True)
+
+    assert code == 1
+    assert len(attempts) == 2
+

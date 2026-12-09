@@ -235,7 +235,7 @@ def ensure_gitlab_repo(glab_user, glab_repo_name, logger=None):
             code, out, err = run_cmd_status([GLAB_CMD, "repo", "create", glab_repo_name, "--private"], retries=1)
             if code == 0:
                 return True
-            if "429" in err or "too many times" in err.lower():
+            if "429" in err or "429" in out or "too many times" in err.lower() or "rate limit" in out.lower():
                 if logger:
                     logger.log_warning(f"GitLab API rate limited when creating {glab_repo_name}. Retrying in 5 seconds (Attempt {attempt+1}/5)...")
                 sleep_abortable(5, abort_check=_active_abort_check.get())
@@ -244,7 +244,15 @@ def ensure_gitlab_repo(glab_user, glab_repo_name, logger=None):
                     logger.log_warning(f"GitLab repo create output for {glab_repo_name}: {err or out}")
                 break
         return False
-    return True
+    try:
+        parsed = json.loads(glab_check)
+        if isinstance(parsed, dict) and "id" in parsed:
+            return True
+    except Exception:
+        pass
+    if logger and glab_check:
+        logger.log_warning(f"Unexpected GitLab API check response for {glab_repo_name}: {glab_check[:200]}")
+    return False
 
 def migrate_releases(repo_name, github_user, glab_user, logger, ignore_network=False):
     import tempfile

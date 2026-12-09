@@ -23,7 +23,16 @@ from rich.prompt import Prompt, Confirm
 console = Console()
 
 from .backup_script import run_backup, ensure_auth, GLAB_CMD, get_github_user
-from .network import cbreak_stdin, is_network_available, poll_skip_key, read_runtime_state, request_skip
+from .network import (
+    cbreak_stdin,
+    is_glab_auth_expired_error,
+    is_network_available,
+    is_rate_limit_error,
+    poll_skip_key,
+    read_runtime_state,
+    refresh_glab_oauth_if_expired,
+    request_skip,
+)
 from .verify_backups import main as verify_main
 
 def _is_active_backup_cmdline(cmdline, pid=None, runtime_pid=None):
@@ -180,7 +189,8 @@ def _build_status_table(gh_user, glab_user, backup_dir, total_gh_repos, running_
     table.add_column("Status / Info", style="white")
 
     table.add_row("GitHub User", f"[bold green]{gh_user}[/bold green]")
-    table.add_row("GitLab User", f"[bold green]{glab_user}[/bold green]" if not str(glab_user).startswith("[bold red]") else glab_user)
+    glab_is_styled = str(glab_user).startswith("[bold ")
+    table.add_row("GitLab User", glab_user if glab_is_styled else f"[bold green]{glab_user}[/bold green]")
     table.add_row("GitLab CLI Path", f"[blue]{GLAB_CMD}[/blue]")
     table.add_row("Local Mirrors Folder", f"[blue]{backup_dir}[/blue]")
     table.add_row("Network Status", "[bold green]ONLINE[/bold green]" if net_online else "[bold red]OFFLINE / PAUSED (Waiting for network)[/bold red]")
@@ -236,8 +246,16 @@ def _get_status_context():
     gh_user = get_github_user()
     try:
         res = subprocess.run([GLAB_CMD, "api", "user"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        err_out = f"{res.stdout or ''}\n{res.stderr or ''}"
+        if res.returncode != 0 and is_glab_auth_expired_error(err_out) and refresh_glab_oauth_if_expired():
+            res = subprocess.run([GLAB_CMD, "api", "user"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+            err_out = f"{res.stdout or ''}\n{res.stderr or ''}"
         if res.returncode == 0 and res.stdout.strip():
             glab_user = json.loads(res.stdout.strip()).get("username", "Unknown")
+        elif is_rate_limit_error(err_out):
+            glab_user = "[bold yellow]Rate Limited (HTTP 429)[/bold yellow]"
+        elif is_glab_auth_expired_error(err_out):
+            glab_user = "[bold red]Session Expired (run glab auth login)[/bold red]"
         else:
             glab_user = "[bold red]Not Authenticated[/bold red]"
     except Exception:

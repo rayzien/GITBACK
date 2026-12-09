@@ -194,6 +194,7 @@ def main():
     missing_repos = []
     missing_releases_dict = {}
     skipped_repos = []
+    error_repos = []
     recent_logs = []
 
     def _push_verify_log(tag, text, repo_name, idx):
@@ -246,17 +247,27 @@ def main():
 
                     # Check if repo exists on GitLab
                     glab_repo_check = run_cmd([GLAB_CMD, "api", f"/projects/{glab_user}%2F{glab_repo_name}"])
+                    proj_info = None
+                    if glab_repo_check:
+                        try:
+                            proj_info = json.loads(glab_repo_check)
+                        except Exception:
+                            proj_info = None
+
                     if "message" in glab_repo_check and "404" in glab_repo_check:
                         repo_status = "[red][MISSING][/red]"
                         missing_repos.append(name)
                         release_status = "-"
-                    else:
+                    elif isinstance(proj_info, dict) and "id" in proj_info:
                         repo_status = "[green][SYNCED][/green]"
 
                         # Check Releases
                         gh_releases_json = run_cmd(["gh", "release", "list", "-R", f"{github_user}/{name}", "--json", "tagName", "--limit", "1000"])
                         if gh_releases_json:
-                            gh_releases = json.loads(gh_releases_json)
+                            try:
+                                gh_releases = json.loads(gh_releases_json)
+                            except Exception:
+                                gh_releases = []
                             if gh_releases:
                                 gh_tags = [r["tagName"] for r in gh_releases]
                                 glab_tags = get_all_glab_releases(glab_user, glab_repo_name)
@@ -272,10 +283,14 @@ def main():
                                 release_status = "[dim]No Releases[/dim]"
                         else:
                             release_status = "[dim]No Releases[/dim]"
+                    else:
+                        repo_status = "[red][ERROR][/red]"
+                        release_status = "-"
+                        error_repos.append(name)
 
                     plain_repo = Text.from_markup(repo_status).plain
                     plain_rel = Text.from_markup(release_status).plain
-                    log_tag = "[x]" if "MISSING" in plain_repo or "MISSING" in plain_rel else "[i]"
+                    log_tag = "[x]" if ("MISSING" in plain_repo or "MISSING" in plain_rel or "ERROR" in plain_repo) else "[i]"
                     _push_verify_log(log_tag, f"{name}: {plain_repo} | {plain_rel}", name, idx)
                 except SkipRequested:
                     repo_status = "[yellow][SKIPPED][/yellow]"
@@ -293,6 +308,12 @@ def main():
 
     console.print(table)
     
+    if error_repos:
+        console.print(
+            f"\n[bold red]Warning: Could not verify {len(error_repos)} repository(ies) due to GitLab API errors "
+            f"({', '.join(error_repos[:10])}{'...' if len(error_repos) > 10 else ''}).[/bold red]"
+        )
+
     if missing_repos or missing_releases_dict:
         console.print("\n[bold red]Action Required:[/bold red]")
         if missing_repos:
@@ -332,10 +353,14 @@ def main():
         else:
             console.print("\n[yellow]Skipped targeted backup. You can run `gitback verify -y` anytime to perform automated backup.[/yellow]")
     else:
-        if skipped_repos:
+        if error_repos or skipped_repos:
+            parts = []
+            if error_repos:
+                parts.append(f"{len(error_repos)} errored")
+            if skipped_repos:
+                parts.append(f"{len(skipped_repos)} skipped repo(s) ({', '.join(skipped_repos)})")
             console.print(
-                f"\n[bold yellow]Verification Complete with {len(skipped_repos)} skipped repo(s) "
-                f"({', '.join(skipped_repos)}). All verified repositories are backed up on GitLab.[/bold yellow]"
+                f"\n[bold yellow]Verification Complete with {', '.join(parts)}. All other checked repositories are backed up on GitLab.[/bold yellow]"
             )
         else:
             console.print("\n[bold green]Verification Complete! 100% of your code and releases are safely backed up on GitLab![/bold green]")
